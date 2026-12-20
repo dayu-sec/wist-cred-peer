@@ -108,7 +108,7 @@ async fn show_init(State(peer): State<Arc<Peer>>, headers: HeaderMap) -> Respons
         .is_some_and(|value| value.contains("text/html"));
 
     if wants_html {
-        return Html(page(state, &config.audience, &preset_url)).into_response();
+        return Html(page(state, &config, &preset_url)).into_response();
     }
     Json(json!({
         "state": state.as_str(),
@@ -136,6 +136,9 @@ struct SubmitInit {
     /// 上报给 cred 的角色；不给就用本服务已声明的 `known_roles`。
     #[serde(default)]
     roles: Option<Vec<String>>,
+    /// 使用 `insecure_tls` 且未固定入口指纹时，操作者必须显式确认跳过入口证书校验。
+    #[serde(default)]
+    acknowledge_insecure: Option<bool>,
 }
 
 async fn submit_init(State(peer): State<Arc<Peer>>, Json(body): Json<SubmitInit>) -> Response {
@@ -165,6 +168,20 @@ async fn submit_init(State(peer): State<Arc<Peer>>, Json(body): Json<SubmitInit>
             StatusCode::FORBIDDEN,
             "setup_code_invalid",
             "invalid setup code",
+        );
+    }
+
+    if init.insecure_tls
+        && init.ca_file.is_none()
+        && init.expected_cred_cert_sha256.is_none()
+        && !body.acknowledge_insecure.unwrap_or(false)
+    {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "insecure_tls_unconfirmed",
+            "this deployment skips cred entry certificate verification (insecure_tls) \
+             and has no pinned fingerprint; confirm acknowledge_insecure=true on the init page \
+             or configure [init].expected_cred_cert_sha256",
         );
     }
 
@@ -315,6 +332,7 @@ async fn enroll(
     }
     // 在消费 body 之前取：这是“我到底连到了谁”的唯一硬证据。
     let cred_certificate_sha256 = peer_certificate_fingerprint(&bundle_response);
+    verify_expected_fingerprint(init, cred_certificate_sha256.as_deref())?;
     let body = bundle_response
         .text()
         .await
@@ -334,9 +352,17 @@ async fn enroll(
         .get("issuer_signing_pub")
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let trust_bundle_pub = bundle
+        .get("trust_bundle_signing_pub")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let issuer_root_pub = bundle
+        .get("issuer_root_pub")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
 
-    // ② 本机密钥 + CSR（私钥永不上送）。
-    let key = rcgen::KeyPair::generate()
+    // ② 本机密钥 + CSR（私钥永不上送；统一 ECDSA P-384）。
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
         .map_err(|err| EnrollError::new("keygen_failed", format!("{err}")))?;
     let mut params = rcgen::CertificateParams::default();
     params
@@ -361,6 +387,7 @@ async fn enroll(
         .send()
         .await
         .map_err(|err| unreachable(init, err))?;
+    let enroll_certificate_sha256 = peer_certificate_fingerprint(&enroll_response);
     let status = enroll_response.status();
     if status.is_redirection() {
         return Err(redirected(
@@ -375,6 +402,7 @@ async fn enroll(
     if !status.is_success() {
         return Err(upstream_error_text("enroll_rejected", status, &body));
     }
+    verify_expected_fingerprint(init, enroll_certificate_sha256.as_deref())?;
     let cert_pem = body;
     if !cert_pem.contains("BEGIN CERTIFICATE") {
         return Err(EnrollError::new(
@@ -392,7 +420,7 @@ async fn enroll(
     }
 
     // ⑤ 原子落盘：先写临时文件再改名，避免半套材料被当成“已初始化”。
-    let written = [
+    let mut written = vec![
         files.cert.clone(),
         files.key.clone(),
         files.client_ca.clone(),
@@ -403,6 +431,17 @@ async fn enroll(
     if let Some(pub_hex) = issuer_pub.filter(|value| !value.is_empty()) {
         let path = files.client_ca.with_file_name("issuer-signing.pub");
         write_atomic(&path, pub_hex.as_bytes(), 0o644)?;
+        written.push(path);
+    }
+    if let Some(pub_line) = trust_bundle_pub.filter(|value| !value.is_empty()) {
+        let path = files.client_ca.with_file_name("trust-bundle-signing.pub");
+        write_atomic(&path, pub_line.as_bytes(), 0o644)?;
+        written.push(path);
+    }
+    if let Some(root) = issuer_root_pub.filter(|value| !value.is_empty()) {
+        let path = files.client_ca.with_file_name("issuer-root.pub");
+        write_atomic(&path, root.as_bytes(), 0o644)?;
+        written.push(path);
     }
 
     // ⑥ 私钥与证书必须配对：rustls 加载时就会校验，不配对这里就报。
@@ -426,6 +465,37 @@ async fn enroll(
 }
 
 /// 入口证书的 SHA-256（小写 hex）：让操作者能把它和 `openssl s_client` 的输出对上。
+/// 配置了 `expected_cred_cert_sha256` 时，校验本次连接观察到的入口叶子证书指纹。
+fn verify_expected_fingerprint(
+    init: &InitConfig,
+    observed: Option<&str>,
+) -> Result<(), EnrollError> {
+    let Some(expected) = init
+        .expected_cred_cert_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let expected = expected.to_ascii_lowercase();
+    match observed.map(str::to_ascii_lowercase) {
+        Some(observed) if observed == expected => Ok(()),
+        Some(observed) => Err(EnrollError::new(
+            "cred_certificate_mismatch",
+            format!(
+                "cred entry certificate fingerprint {observed} does not match the pinned \
+                 expected_cred_cert_sha256 {expected}; aborting without writing materials"
+            ),
+        )),
+        None => Err(EnrollError::new(
+            "cred_certificate_mismatch",
+            "could not read the cred entry certificate fingerprint to verify \
+             expected_cred_cert_sha256",
+        )),
+    }
+}
+
 fn peer_certificate_fingerprint(response: &reqwest::Response) -> Option<String> {
     let der = response
         .extensions()
@@ -630,7 +700,10 @@ fn fail(status: StatusCode, code: &'static str, message: impl Into<String>) -> R
 const INIT_SCRIPT: &str = r#"<script>
 document.getElementById('f').addEventListener('submit', async (event) => {
   event.preventDefault();
-  const data = Object.fromEntries(new FormData(event.target).entries());
+  const data = {};
+  for (const [key, value] of new FormData(event.target).entries()) {
+    data[key] = key === 'acknowledge_insecure' ? true : value;
+  }
   for (const key of ['cred_url', 'host']) if (!data[key]) delete data[key];
   const out = document.getElementById('out');
   out.textContent = '注册中…';
@@ -639,12 +712,19 @@ document.getElementById('f').addEventListener('submit', async (event) => {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(data),
   });
-  out.textContent = await response.text();
-  if (response.ok) out.textContent += '\n\n完成：材料已落盘，收数监听会自动起来（无需重启）。\n若你是在服务**运行中**删掉材料后重新接入的，请重启本服务 —— 已加载的旧证书不会自行替换。\n核对 cred_certificate_sha256 与入口证书指纹一致再离开本页。';
+  const text = await response.text();
+  out.textContent = text;
+  if (response.ok) {
+    let fingerprint = '';
+    try { fingerprint = JSON.parse(text).cred_certificate_sha256 || ''; } catch (_) {}
+    out.textContent += '\n\n完成：材料已落盘，收数监听会自动起来（无需重启）。\n若你是在服务**运行中**删掉材料后重新接入的，请重启本服务 —— 已加载的旧证书不会自行替换。\n核对 cred_certificate_sha256 与入口证书指纹一致再离开本页。';
+    if (fingerprint) out.textContent += '\n\ncred 入口证书指纹（SHA-256）：\n' + fingerprint;
+  }
 });
 </script>"#;
 
-fn page(state: InitState, audience: &str, preset_url: &str) -> String {
+fn page(state: InitState, config: &Config, preset_url: &str) -> String {
+    let audience = &config.audience;
     let body = if state == InitState::Initialized {
         format!(
             "<h1>{audience} 已初始化</h1><p>要重新接入，删掉身份材料（server.crt / server.key / client-ca.pem）后重启。</p>"
@@ -658,9 +738,28 @@ fn page(state: InitState, audience: &str, preset_url: &str) -> String {
                 r#"<label>cred 注册入口<input name="cred_url" value="{preset_url}" readonly></label>"#
             )
         };
+        let init = config.init.as_ref();
+        let insecure_unpinned = init.is_some_and(|init| {
+            init.insecure_tls && init.ca_file.is_none() && init.expected_cred_cert_sha256.is_none()
+        });
+        let insecure_notice = if insecure_unpinned {
+            r#"<p class="warn">⚠ 本部署没有配置 <code>[init].ca_file</code>，也没有固定入口证书指纹：本次注册会跳过 cred 入口的 TLS 证书校验（<code>insecure_tls</code>，仅限首次接入）。注册完成后请务必用返回的 <code>cred_certificate_sha256</code> 与入口证书核对。</p>
+<label><input type="checkbox" name="acknowledge_insecure" value="true" required> 我确认已核对 cred 入口地址，理解本次跳过入口证书校验</label>"#
+                .to_string()
+        } else if let Some(expected) =
+            init.and_then(|init| init.expected_cred_cert_sha256.as_deref())
+        {
+            format!(
+                "<p>已固定 cred 入口证书指纹：<code>{}</code>（注册时会校验，不匹配不落盘）</p>",
+                expected.trim()
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<h1>{audience} 初始化</h1>
 <p>两样都要：<b>setup code</b> 证明你有权指定 cred 地址，<b>接入券</b>证明 cred 允许这个系统接入。</p>
+{insecure_notice}
 <form id="f">
   <label>setup code<input name="setup_code" type="password" autocomplete="off" required></label>
   {cred_field}
@@ -676,7 +775,8 @@ fn page(state: InitState, audience: &str, preset_url: &str) -> String {
         "<!doctype html><meta charset=utf-8><title>{audience} 初始化</title>\
          <style>body{{font-family:system-ui;max-width:38rem;margin:3rem auto;padding:0 1rem}}\
          label{{display:block;margin:.6rem 0}}input{{width:100%;padding:.4rem}}\
-         pre{{background:#f5f5f5;padding:.8rem;white-space:pre-wrap}}</style>{body}"
+         input[type=checkbox]{{width:auto}}pre{{background:#f5f5f5;padding:.8rem;white-space:pre-wrap}}\
+         .warn{{background:#fff3cd;padding:.6rem;border-left:3px solid #d39e00}}</style>{body}"
     )
 }
 
@@ -713,7 +813,8 @@ mod tests {
                 setup_code: "crp_test_setup_code".to_string(),
                 cred_url: None,
                 ca_file: None,
-                insecure_tls: true,
+                insecure_tls: false,
+                expected_cred_cert_sha256: None,
             },
         )
     }
@@ -923,6 +1024,7 @@ mod tests {
                 cred_url: None,
                 ca_file: None,
                 insecure_tls: false,
+                expected_cred_cert_sha256: None,
             });
         let err = match Peer::open(config) {
             Ok(_) => panic!("empty setup code must be refused"),
@@ -941,6 +1043,7 @@ mod tests {
                 cred_url: None,
                 ca_file: None,
                 insecure_tls: false,
+                expected_cred_cert_sha256: None,
             });
         assert!(Peer::open(no_identity).is_err());
 
@@ -951,6 +1054,7 @@ mod tests {
                 cred_url: None,
                 ca_file: None,
                 insecure_tls: false,
+                expected_cred_cert_sha256: None,
             });
         let err = match Peer::open(no_endpoint) {
             Ok(_) => panic!("missing endpoint must be refused"),
@@ -960,6 +1064,29 @@ mod tests {
     }
 
     // ── 错误文本截断：cred 的错误消息可能是中文 ──
+
+    #[test]
+    fn a_bad_expected_fingerprint_is_a_config_error() {
+        let dir = temp_dir("badpin");
+        let config = Config::new("wist-console", dir.join("credentials.json"))
+            .publish_endpoint("https://console.internal:18802/api/v1/internal/credentials")
+            .identity(identity(&dir))
+            .init(InitConfig {
+                setup_code: "crp_x".to_string(),
+                cred_url: None,
+                ca_file: None,
+                insecure_tls: true,
+                expected_cred_cert_sha256: Some("not-a-sha256".to_string()),
+            });
+        let err = match Peer::open(config) {
+            Ok(_) => panic!("malformed fingerprint must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("expected_cred_cert_sha256"),
+            "{err}"
+        );
+    }
 
     #[test]
     fn a_trust_anchor_and_insecure_tls_cannot_be_combined() {
@@ -978,6 +1105,7 @@ mod tests {
                 cred_url: None,
                 ca_file: Some(ca),
                 insecure_tls: true,
+                expected_cred_cert_sha256: None,
             });
         let err = match Peer::open(config) {
             Ok(_) => panic!("must refuse ca_file + insecure_tls"),
@@ -997,6 +1125,7 @@ mod tests {
                 cred_url: None,
                 ca_file: Some(dir.join("nope.pem")),
                 insecure_tls: false,
+                expected_cred_cert_sha256: None,
             });
         let err = match Peer::open(config) {
             Ok(_) => panic!("must refuse a missing ca_file"),
@@ -1106,7 +1235,7 @@ mod tests {
         authority: &wist_pki::CertificateAuthority,
         common_name: &str,
     ) -> (String, String) {
-        let key = rcgen::KeyPair::generate().expect("key");
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("key");
         let mut params = rcgen::CertificateParams::default();
         params
             .distinguished_name
@@ -1213,6 +1342,16 @@ mod tests {
         let key = std::fs::read_to_string(dir.join("server.key")).expect("key");
         assert!(cert.contains("BEGIN CERTIFICATE"));
         assert!(key.contains("PRIVATE KEY"));
+        let parsed_key = rcgen::KeyPair::from_pem(&key).expect("parse generated key");
+        assert_eq!(
+            parsed_key.algorithm(),
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+            "self-registration must generate a P-384 key"
+        );
+        let (_, cert_pem) = x509_parser::pem::parse_x509_pem(cert.as_bytes()).expect("cert pem");
+        let (_, parsed_cert) =
+            X509Certificate::from_der(&cert_pem.contents).expect("parse issued cert");
+        assert_eq!(parsed_cert.public_key().subject_public_key.data.len(), 97);
         assert!(
             dir.join("client-ca.pem").is_file(),
             "client CA must be written"
@@ -1272,6 +1411,7 @@ mod tests {
                 cred_url: None,
                 ca_file: Some(ca_file),
                 insecure_tls: false,
+                expected_cred_cert_sha256: None,
             },
         );
         let (status, body) = request(
@@ -1305,6 +1445,7 @@ mod tests {
                 cred_url: None,
                 ca_file: None,
                 insecure_tls: false,
+                expected_cred_cert_sha256: None,
             },
         );
         let (status, body) = request(
@@ -1329,6 +1470,84 @@ mod tests {
         assert!(!dir.join("client-ca.pem").exists());
     }
 
+    #[tokio::test]
+    async fn insecure_tls_requires_explicit_confirmation() {
+        let (addr, _ca_pem, leaf_sha256) = stub_cred_tls().await;
+        let dir = temp_dir("insecure-ack");
+        let init = InitConfig {
+            setup_code: "crp_test_setup_code".to_string(),
+            cred_url: None,
+            ca_file: None,
+            insecure_tls: true,
+            expected_cred_cert_sha256: None,
+        };
+        let body = json!({
+            "setup_code": "crp_test_setup_code",
+            "ticket": "wot_test",
+            "cred_url": format!("https://localhost:{}", addr.port()),
+        });
+        let (status, response) = request(
+            router(with_init(&dir, init.clone())),
+            "POST",
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], "insecure_tls_unconfirmed");
+        assert!(!dir.join("server.crt").exists());
+
+        let mut confirmed = body;
+        confirmed["acknowledge_insecure"] = json!(true);
+        let (status, response) =
+            request(router(with_init(&dir, init)), "POST", Some(confirmed)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["cred_certificate_sha256"], leaf_sha256);
+    }
+
+    #[tokio::test]
+    async fn expected_fingerprint_mismatch_is_refused_before_writing_materials() {
+        let (addr, _ca_pem, leaf_sha256) = stub_cred_tls().await;
+        let body = json!({
+            "setup_code": "crp_test_setup_code",
+            "ticket": "wot_test",
+            "cred_url": format!("https://localhost:{}", addr.port()),
+        });
+
+        let bad_dir = temp_dir("pin-bad");
+        let bad = with_init(
+            &bad_dir,
+            InitConfig {
+                setup_code: "crp_test_setup_code".to_string(),
+                cred_url: None,
+                ca_file: None,
+                insecure_tls: true,
+                expected_cred_cert_sha256: Some("00".repeat(32)),
+            },
+        );
+        let (status, response) = request(router(bad), "POST", Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{response}");
+        assert_eq!(response["error"]["code"], "cred_certificate_mismatch");
+        assert!(!bad_dir.join("server.crt").exists());
+        assert!(!bad_dir.join("server.key").exists());
+        assert!(!bad_dir.join("client-ca.pem").exists());
+
+        let good_dir = temp_dir("pin-good");
+        let good = with_init(
+            &good_dir,
+            InitConfig {
+                setup_code: "crp_test_setup_code".to_string(),
+                cred_url: None,
+                ca_file: None,
+                insecure_tls: true,
+                expected_cred_cert_sha256: Some(leaf_sha256.clone()),
+            },
+        );
+        let (status, response) = request(router(good), "POST", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["cred_certificate_sha256"], leaf_sha256);
+        assert!(good_dir.join("server.crt").is_file());
+    }
+
     #[test]
     fn a_publish_endpoint_without_a_host_is_a_config_error() {
         let dir = temp_dir("badendpoint");
@@ -1341,6 +1560,7 @@ mod tests {
                 cred_url: None,
                 ca_file: None,
                 insecure_tls: false,
+                expected_cred_cert_sha256: None,
             });
         let err = match Peer::open(config) {
             Ok(_) => panic!("endpoint without a host must be refused"),

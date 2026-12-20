@@ -79,6 +79,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ca_file: env("WIST_PEER_CA_FILE").map(Into::into),
             // 默认**不接受**自签证书；没 CA 时才显式打开（并把返回的指纹拿去核对）。
             insecure_tls: env("WIST_PEER_INSECURE_TLS").as_deref() == Some("1"),
+            // 可选：固定入口叶子证书 SHA-256；配置后注册时会校验，不匹配不落盘。
+            expected_cred_cert_sha256: env("WIST_PEER_EXPECTED_CERT_SHA256"),
         })
         .allow_issuer("wist-cred")
         .known_roles(roles);

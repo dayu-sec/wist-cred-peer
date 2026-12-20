@@ -6,17 +6,20 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wist_auth::credential::{CredentialEntry, CredentialError};
+use wist_auth::trust_bundle::{IssuerKeySet, TrustBundle};
 use wist_pki::PeerIdentity;
 
 use crate::peer::{AuthDenial, Peer};
+use crate::trust::TrustError;
 
 /// 撤销请求体。
 ///
@@ -46,6 +49,14 @@ pub(crate) fn router(peer: Arc<Peer>, with_verify_endpoint: bool) -> Router {
         .route(&base, post(register))
         .route(&format!("{base}/{{credential_id}}/revoke"), post(revoke))
         .route("/healthz", get(healthz));
+    if peer.trust_bundle_supported() {
+        app = app
+            .route("/api/v1/internal/trust-bundle", put(put_trust_bundle))
+            .route(
+                "/api/v1/internal/issuer-keys",
+                put(put_issuer_keys).get(get_issuer_keys),
+            );
+    }
     if with_verify_endpoint {
         app = app.route("/verify", post(verify));
     }
@@ -124,7 +135,114 @@ async fn healthz(State(peer): State<Arc<Peer>>) -> Json<Value> {
         "audience": peer.config().audience,
         "registered": peer.registered(),
         "rejected_on_load": peer.rejected_on_load(),
+        "trust_bundle_supported": peer.trust_bundle_supported(),
+        "trust_bundle_revision": peer.trust_bundle_revision(),
+        "bundle_issuer_keys": peer.bundle_issuer_keys_supported(),
+        "root_rotation": peer.root_rotation_supported(),
+        "issuer_keys_generation": peer.issuer_keys_generation(),
+        "supported_sig_algs": peer.supported_signature_algorithms(),
     }))
+}
+
+const MAX_TRUST_BODY_BYTES: usize = 1024 * 1024;
+
+/// `PUT /api/v1/internal/trust-bundle`：接收 cred 推的签名 bundle。
+async fn put_trust_bundle(
+    State(peer): State<Arc<Peer>>,
+    identity: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
+    if let Err(denial) = peer.authorize(identity.as_ref().map(|Extension(id)| id)) {
+        return denial.into_response();
+    }
+    if body.len() > MAX_TRUST_BODY_BYTES {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "trust_bundle_malformed",
+            format!("trust bundle body exceeds {MAX_TRUST_BODY_BYTES} bytes"),
+        );
+    }
+    let bundle: TrustBundle = match serde_json::from_slice(&body) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "trust_bundle_malformed",
+                format!("invalid trust bundle JSON: {err}"),
+            );
+        }
+    };
+    match peer.apply_trust_bundle(bundle) {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({
+                "revision": result.revision,
+                "accepted": result.accepted,
+                "applied": result.applied,
+            })),
+        )
+            .into_response(),
+        Err(error) => trust_error(error),
+    }
+}
+
+async fn put_issuer_keys(
+    State(peer): State<Arc<Peer>>,
+    identity: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
+    if let Err(denial) = peer.authorize(identity.as_ref().map(|Extension(id)| id)) {
+        return denial.into_response();
+    }
+    if body.len() > MAX_TRUST_BODY_BYTES {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "issuer_keys_verify_failed",
+            format!("issuer keyset body exceeds {MAX_TRUST_BODY_BYTES} bytes"),
+        );
+    }
+    let keyset: IssuerKeySet = match serde_json::from_slice(&body) {
+        Ok(keyset) => keyset,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "issuer_keys_verify_failed",
+                format!("invalid issuer keyset JSON: {err}"),
+            );
+        }
+    };
+    match peer.apply_issuer_keys(keyset) {
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({
+                "generation": result.revision,
+                "accepted": result.accepted,
+                "applied": result.applied,
+            })),
+        )
+            .into_response(),
+        Err(error) => trust_error(error),
+    }
+}
+
+async fn get_issuer_keys(
+    State(peer): State<Arc<Peer>>,
+    identity: Option<Extension<PeerIdentity>>,
+) -> Response {
+    if let Err(denial) = peer.authorize(identity.as_ref().map(|Extension(id)| id)) {
+        return denial.into_response();
+    }
+    Json(json!({
+        "generation": peer.issuer_keys_generation(),
+        "trust_bundle_revision": peer.trust_bundle_revision(),
+        "supported_sig_algs": peer.supported_signature_algorithms(),
+    }))
+    .into_response()
+}
+
+fn trust_error(error: TrustError) -> Response {
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_REQUEST);
+    api_error(status, error.code(), error.to_string())
 }
 
 /// `POST /verify`：**联调用**。把 token 交给本服务判一次，返回同样的 `VerifiedCredential`。
@@ -255,6 +373,7 @@ mod tests {
             expires_at: now + 3_600,
             revision,
             revoked_at: None,
+            signature_algorithm: None,
             signature: None,
         }
     }
@@ -422,6 +541,8 @@ mod tests {
         assert_eq!(body["audience"], "wist-ingest");
         assert_eq!(body["registered"], 0);
         assert_eq!(body["rejected_on_load"], 0);
+        assert_eq!(body["trust_bundle_supported"], false);
+        assert_eq!(body["bundle_issuer_keys"], false);
     }
 
     // ── 签名（Ed25519）：授权内容被改过就拒收 ───────────────────────────
@@ -472,6 +593,42 @@ mod tests {
         let mut negative_skew = Config::new("wist-ingest", dir.0.join("b.json"));
         negative_skew.clock_skew_seconds = -1;
         assert!(Peer::open(negative_skew).is_err());
+    }
+
+    #[tokio::test]
+    async fn p384_signed_register_is_accepted_with_p384_verifier_key() {
+        let dir = TempDir::new("sig-p384");
+        let (pkcs8, public) = wist_auth::signing::generate_signing_key(
+            wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+        )
+        .expect("p384 keypair");
+        let verifier = wist_auth::signing::VerifierKey::ecdsa_p384(public).expect("p384 verifier");
+        let config = Config::new("wist-ingest", dir.0.join("credentials.json"))
+            .allow_issuer("wist-cred")
+            .known_roles(["read", "investigation:run"])
+            .require_signature(true)
+            .issuer_verifier_key(verifier);
+        let app = Peer::open(config)
+            .expect("open p384 peer")
+            .router_with_verify();
+        let mut entry = entry(1);
+        entry.signature_algorithm = Some("ecdsa-p384-sha384".to_string());
+        entry.signature = Some(
+            wist_auth::signing::sign_entry(
+                &entry,
+                wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+                &pkcs8,
+            )
+            .expect("sign p384"),
+        );
+        let (status, body) = post(
+            app,
+            "/api/v1/internal/credentials",
+            Some(identity("wist-cred")),
+            json!(entry),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]
@@ -533,5 +690,201 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["revision"], 2);
+    }
+
+    async fn put_raw(
+        app: Router,
+        uri: &str,
+        identity: Option<PeerIdentity>,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        if let Some(identity) = identity {
+            request.extensions_mut().insert(identity);
+        }
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn keyset_update_replaces_credential_verifier_keys_without_restart() {
+        use wist_auth::trust_bundle::{
+            IssuerKeySet, IssuerPublicKey, KeyPurpose, KeyStatus, SignatureEntry, sign_keyset,
+        };
+        let dir = TempDir::new("keyset-cred");
+        let (root_private, root_public) = wist_auth::signing::generate_signing_key(
+            wist_auth::signing::SignatureAlgorithm::Ed25519,
+        )
+        .expect("root key");
+        let (old_private, old_public) = keypair();
+        let (p384_private, p384_public) = wist_auth::signing::generate_signing_key(
+            wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+        )
+        .expect("p384 key");
+        let config = Config::new("wist-ingest", dir.0.join("credentials.json"))
+            .allow_issuer("wist-cred")
+            .known_roles(["read", "investigation:run"])
+            .require_signature(true)
+            .issuer_public_key(old_public)
+            .trust_bundle_store(dir.0.join("trust-bundle.json"))
+            .issuer_root_key(
+                wist_auth::signing::VerifierKey::ed25519(root_public).expect("root verifier"),
+            );
+        let peer = Peer::open(config).expect("open peer");
+        assert!(peer.bundle_issuer_keys_supported());
+        let mut keyset = IssuerKeySet {
+            generation: 1,
+            keys: vec![IssuerPublicKey {
+                kid: "cred-p384-1".to_string(),
+                alg: wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+                purpose: vec![KeyPurpose::Credential],
+                public_key: p384_public
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect(),
+                status: KeyStatus::Active,
+                not_before: "2026-01-01T00:00:00+00:00".to_string(),
+                not_after: "2027-01-01T00:00:00+00:00".to_string(),
+            }],
+            roots: Vec::new(),
+            signatures: Vec::new(),
+        };
+        let value = sign_keyset(
+            &keyset,
+            wist_auth::signing::SignatureAlgorithm::Ed25519,
+            "root-1",
+            &root_private,
+        )
+        .expect("sign keyset");
+        keyset.signatures.push(SignatureEntry {
+            alg: wist_auth::signing::SignatureAlgorithm::Ed25519,
+            kid: "root-1".to_string(),
+            value,
+        });
+        let app = peer.router();
+        let (status, body) = put_raw(
+            app.clone(),
+            "/api/v1/internal/issuer-keys",
+            Some(identity("wist-cred")),
+            &serde_json::to_string(&keyset).expect("json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["generation"], 1);
+        assert_eq!(body["applied"], true);
+
+        // 旧 Ed25519 钥签的凭据现在被拒（keyset 只信任 P-384 钥）。
+        let old_entry = signed_entry(1, &old_private);
+        let (status, body) = post(
+            app.clone(),
+            "/api/v1/internal/credentials",
+            Some(identity("wist-cred")),
+            json!(old_entry),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "credential_signature_invalid");
+
+        // P-384 钥签的凭据无需重启即通过。
+        let mut new_entry = entry(2);
+        new_entry.signature_algorithm = Some("ecdsa-p384-sha384".to_string());
+        new_entry.signature = Some(
+            wist_auth::signing::sign_entry(
+                &new_entry,
+                wist_auth::signing::SignatureAlgorithm::EcdsaP384Sha384,
+                &p384_private,
+            )
+            .expect("sign p384"),
+        );
+        let (status, body) = post(
+            app,
+            "/api/v1/internal/credentials",
+            Some(identity("wist-cred")),
+            json!(new_entry),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn trust_routes_are_mounted_only_when_configured_and_require_mtls() {
+        let dir = TempDir::new("trust-routes");
+        // 未配置 trust_bundle_store：路由不存在（老 peer 行为）。
+        let plain = peer(&dir);
+        let app = plain.router();
+        let (status, _) = put_raw(
+            app,
+            "/api/v1/internal/trust-bundle",
+            Some(identity("wist-cred")),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // 配置后：无证书 401、非白名单 403、畸形报文 400。
+        let config = Config::new("wist-ingest", dir.0.join("credentials2.json"))
+            .allow_issuer("wist-cred")
+            .trust_bundle_store(dir.0.join("trust-bundle.json"));
+        let configured = Peer::open(config).expect("open configured peer");
+        let app = configured.router();
+        let (status, body) =
+            put_raw(app.clone(), "/api/v1/internal/trust-bundle", None, "{}").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], "client_certificate_required");
+
+        let (status, body) = put_raw(
+            app.clone(),
+            "/api/v1/internal/trust-bundle",
+            Some(identity("someone-else")),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "issuer_not_allowed");
+
+        let (status, body) = put_raw(
+            app.clone(),
+            "/api/v1/internal/trust-bundle",
+            Some(identity("wist-cred")),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "trust_bundle_malformed");
+
+        // healthz 暴露 trust 状态字段。
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["trust_bundle_supported"], true);
+        assert_eq!(value["trust_bundle_revision"], 0);
+        // 没 pin root 公钥时不能声称支持 bundle 内嵌 keyset。
+        assert_eq!(value["bundle_issuer_keys"], false);
+        assert!(
+            value["supported_sig_algs"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
     }
 }

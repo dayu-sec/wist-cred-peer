@@ -51,6 +51,7 @@ mod init;
 mod login;
 mod peer;
 mod serve;
+mod trust;
 
 pub use config::{Config, IdentityFiles, InitConfig};
 pub use error::{Error, Result};

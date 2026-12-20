@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use wist_auth::credential::{CredentialError, CredentialStore, StoreParams, VerifiedCredential};
+use wist_auth::trust_bundle::TrustBundle;
 use wist_pki::PeerIdentity;
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::trust::{ApplyResult, TrustError, TrustRuntime};
 
 /// 一个验证方（X）的运行时。
 ///
@@ -15,6 +17,8 @@ use crate::error::{Error, Result};
 pub struct Peer {
     config: Arc<Config>,
     store: CredentialStore,
+    /// trust bundle / issuer keyset 状态（watch 通知宿主热加载）。
+    trust: Arc<TrustRuntime>,
     /// 初始化闸门：**跟着进程（Peer）走**，不跟着 router 走 ——
     /// 同一个 Peer 可能被构建出多个 router（测试、多端口挂载），而"只允许初始化一次"
     /// 是进程级不变量。
@@ -104,6 +108,14 @@ impl Peer {
                     ca_file.display()
                 )));
             }
+            if let Some(expected) = &init.expected_cred_cert_sha256 {
+                let value = expected.trim();
+                if value.len() != 64 || !value.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    return Err(Error::Config(
+                        "init.expected_cred_cert_sha256 must be a 64-character hex SHA-256".into(),
+                    ));
+                }
+            }
         }
         // 上限 <= 0 会让凭据一登记就过期；这是配置错，不是运行时问题。
         if let Some((role, seconds)) = config
@@ -127,10 +139,13 @@ impl Peer {
         let store = CredentialStore::open(config.store_path.clone(), params)
             .map_err(|err| Error::Store(err.to_string()))?;
 
+        let trust = Arc::new(TrustRuntime::open(&config));
+        store.update_issuer_public_keys(trust.credential_keys());
         Ok(Arc::new(Self {
             config: Arc::new(config),
             init_gate: tokio::sync::Mutex::new(()),
             store,
+            trust,
         }))
     }
 
@@ -146,6 +161,66 @@ impl Peer {
     /// 启动加载时因签名不合格被丢弃的条数（运维应当关注：非 0 意味着磁盘被改过）。
     pub fn rejected_on_load(&self) -> usize {
         self.store.rejected_on_load()
+    }
+
+    /// 当前 trust bundle（无则 None）。
+    pub fn trust_bundle(&self) -> Option<Arc<TrustBundle>> {
+        self.trust.bundle()
+    }
+
+    /// 订阅 trust bundle 更新（宿主用来热加载；首值即为当前状态）。
+    pub fn subscribe_trust_bundle(&self) -> tokio::sync::watch::Receiver<Option<Arc<TrustBundle>>> {
+        self.trust.subscribe()
+    }
+
+    pub fn trust_bundle_supported(&self) -> bool {
+        self.trust.supported()
+    }
+
+    /// 是否能验证 bundle 内嵌的 root 签名 keyset（需要接入时 pin 过 root 公钥）。
+    pub fn bundle_issuer_keys_supported(&self) -> bool {
+        self.trust.bundle_issuer_keys_supported()
+    }
+
+    /// 是否支持从 root-signed keyset 自动采纳新的 root 集合（自动 root 轮换）。
+    pub fn root_rotation_supported(&self) -> bool {
+        self.trust.root_rotation_supported()
+    }
+
+    pub fn trust_bundle_revision(&self) -> u64 {
+        self.trust.revision()
+    }
+
+    pub fn issuer_keys_generation(&self) -> u64 {
+        self.trust.keyset_generation()
+    }
+
+    pub fn supported_signature_algorithms(&self) -> Vec<&'static str> {
+        self.trust.supported_algorithms()
+    }
+
+    pub(crate) fn apply_trust_bundle(
+        &self,
+        bundle: TrustBundle,
+    ) -> std::result::Result<ApplyResult, TrustError> {
+        let result = self.trust.apply_bundle(bundle);
+        if result.is_ok() {
+            self.store
+                .update_issuer_public_keys(self.trust.credential_keys());
+        }
+        result
+    }
+
+    pub(crate) fn apply_issuer_keys(
+        &self,
+        keyset: wist_auth::trust_bundle::IssuerKeySet,
+    ) -> std::result::Result<ApplyResult, TrustError> {
+        let result = self.trust.apply_keyset(keyset);
+        if result.is_ok() {
+            self.store
+                .update_issuer_public_keys(self.trust.credential_keys());
+        }
+        result
     }
 
     /// axum 路由：`POST {base}`、`POST {base}/{id}/revoke`、`GET /healthz`。

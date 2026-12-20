@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0] - 2026-12-20
+
+### 新增：trust bundle / issuer keyset 接收与 P-384
+
+- 新增 `PUT /api/v1/internal/trust-bundle` 与 `GET/PUT /api/v1/internal/issuer-keys`：
+  - bundle / keyset 由 pinned issuer root 验签，keyset generation / bundle revision 严格单调；
+  - trust-bundle 落盘（同目录临时文件 + rename），并把内嵌 keyset 作为 trust-bundle 验签钥来源；
+  - keyset 可按 `roots` 元数据自动采纳新 root 集合（root 轮换），
+    持久化到 `*.issuer-roots.json`，重启后以持久化 root state 为准；
+  - 旧 keyset 不能把已采纳的 root 集合回滚到旧代次。
+- 签发方公钥支持 Ed25519 / ECDSA P-384（多把、按算法验签）；signing / credential 验签均支持 P-384。
+- 自注册支持 `ca_file` / `expected_cred_cert_sha256`：自签入口必须显式确认 `insecure_tls` 或固定指纹。
+- `/healthz` 增 `trust_bundle_supported` / `trust_bundle_revision` / `bundle_issuer_keys` /
+  `root_rotation` / `issuer_keys_generation` / `supported_sig_algs`。
+
 ## [0.5.0] - 2026-11-05
 
 ### 新增：登录端点（把访问令牌换成身份 + 角色）

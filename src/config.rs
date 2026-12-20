@@ -31,8 +31,16 @@ pub struct Config {
     /// - `register`：缺签名 / 验不过 → 拒收；
     /// - 从磁盘加载：验不过的记录直接丢弃。
     pub require_signature: bool,
-    /// 信任的签发方 Ed25519 公钥（裸 32 字节）。空 = 一把都不信（fail-closed）。
-    pub issuer_public_keys: Vec<Vec<u8>>,
+    /// 信任的签发方公钥（带算法）。空 = 一把都不信（fail-closed）。
+    pub issuer_public_keys: Vec<wist_auth::signing::VerifierKey>,
+    /// trust bundle 落盘位置；`None` = 不挂 trust-bundle/keyset 路由（老行为 404）。
+    pub trust_bundle_store: Option<PathBuf>,
+    /// trust bundle 验签公钥（独立于 credential 钥；为空时回退 `issuer_public_keys`）。
+    pub trust_bundle_verifier_keys: Vec<wist_auth::signing::VerifierKey>,
+    /// 接入时 pin 的 issuer root 公钥：验 keyset（`issuer_keys`/`issuer-keys`）。
+    pub issuer_root_keys: Vec<wist_auth::signing::VerifierKey>,
+    /// issuer keyset 落盘位置（可选）。
+    pub trust_keyset_store: Option<PathBuf>,
     /// 本服务在 cred 眼里的收数地址（部署事实）。
     ///
     /// 由**部署配置**渲染（如栈里的 `CREDENTIALS_BIND_IP/HOST_PORT`），不由命令行参数给。
@@ -52,9 +60,12 @@ pub struct InitConfig {
     pub cred_url: Option<String>,
     /// 信任锚：入口的自签 CA（PEM）。配了就不再靠人眼看指纹。
     pub ca_file: Option<PathBuf>,
-    /// 接受自签入口的证书。**与 `ca_file` 互斥**；只在没有信任锚的首次注册时用，
-    /// 而且要把页面上观察到的指纹拿去人工核对。
+    /// 接受自签入口的证书。**与 `ca_file` 互斥**；只用于首次注册，
+    /// 且必须显式确认（页面勾选）或配合 `expected_cred_cert_sha256` 固定指纹。
     pub insecure_tls: bool,
+    /// 预期 cred 入口叶子证书的 SHA-256（64 hex）。配置后在注册阶段先校验
+    /// 实际观察到的入口证书指纹，不一致直接中止且不落任何材料。
+    pub expected_cred_cert_sha256: Option<String>,
 }
 
 /// 注册产物：服务器证书、私钥、客户端信任锚。
@@ -81,6 +92,10 @@ impl Config {
             clock_skew_seconds: 60,
             require_signature: false,
             issuer_public_keys: Vec::new(),
+            trust_bundle_store: None,
+            trust_bundle_verifier_keys: Vec::new(),
+            issuer_root_keys: Vec::new(),
+            trust_keyset_store: None,
             publish_endpoint: None,
             init: None,
             identity: None,
@@ -139,16 +154,60 @@ impl Config {
         self
     }
 
-    /// 信任一把签发方公钥（裸 32 字节 Ed25519）。可多次调用以支持轮换期。
+    /// 信任一把签发方 Ed25519 公钥（裸 32 字节，兼容旧 API）。
     pub fn issuer_public_key(mut self, key: impl Into<Vec<u8>>) -> Self {
-        self.issuer_public_keys.push(key.into());
+        if let Ok(key) = wist_auth::signing::VerifierKey::ed25519(key.into()) {
+            self.issuer_public_keys.push(key);
+        }
         self
     }
 
-    /// 从 32 字节 hex 文本加一把公钥（`require_signature` 时最常用）。
-    pub fn issuer_public_key_hex(mut self, text: &str) -> crate::Result<Self> {
-        let key = wist_auth::signing::parse_public_key_hex(text).map_err(crate::Error::Config)?;
+    /// 信任一把签发方公钥（带算法；P-384/Ed25519 用）。
+    pub fn issuer_verifier_key(mut self, key: wist_auth::signing::VerifierKey) -> Self {
         self.issuer_public_keys.push(key);
+        self
+    }
+
+    /// 从文本加一把签发方公钥：支持旧裸 64-hex（ed25519）与 `ecdsa-p384-sha384:<194-hex>`。
+    pub fn issuer_public_key_hex(mut self, text: &str) -> crate::Result<Self> {
+        let key =
+            wist_auth::signing::parse_verifier_key_line(text).map_err(crate::Error::Config)?;
+        self.issuer_public_keys.push(key);
+        Ok(self)
+    }
+
+    /// 配置 trust bundle 落盘位置（同时开启 trust-bundle / keyset 接收路由）。
+    pub fn trust_bundle_store(mut self, path: impl Into<PathBuf>) -> Self {
+        self.trust_bundle_store = Some(path.into());
+        self
+    }
+
+    pub fn trust_keyset_store(mut self, path: impl Into<PathBuf>) -> Self {
+        self.trust_keyset_store = Some(path.into());
+        self
+    }
+
+    pub fn trust_bundle_verifier_key(mut self, key: wist_auth::signing::VerifierKey) -> Self {
+        self.trust_bundle_verifier_keys.push(key);
+        self
+    }
+
+    pub fn issuer_root_key(mut self, key: wist_auth::signing::VerifierKey) -> Self {
+        self.issuer_root_keys.push(key);
+        self
+    }
+
+    /// 从公钥文件文本（多行、可注释）加载 trust-bundle 验签公钥。
+    pub fn trust_bundle_verifier_keys_text(mut self, text: &str) -> crate::Result<Self> {
+        let keys = wist_auth::signing::parse_verifier_keys(text).map_err(crate::Error::Config)?;
+        self.trust_bundle_verifier_keys.extend(keys);
+        Ok(self)
+    }
+
+    /// 从公钥文件文本（多行、可注释）加载 issuer root 公钥。
+    pub fn issuer_root_keys_text(mut self, text: &str) -> crate::Result<Self> {
+        let keys = wist_auth::signing::parse_verifier_keys(text).map_err(crate::Error::Config)?;
+        self.issuer_root_keys.extend(keys);
         Ok(self)
     }
 }

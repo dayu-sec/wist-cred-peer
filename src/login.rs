@@ -264,6 +264,7 @@ mod tests {
             expires_at: now + 3_600,
             revision: 1,
             revoked_at: None,
+            signature_algorithm: None,
             signature: None,
         };
         let identity = wist_pki::PeerIdentity {

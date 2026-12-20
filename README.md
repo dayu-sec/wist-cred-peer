@@ -63,7 +63,9 @@ let config = Config::new("wist-console", "/var/lib/wist-console/credentials.json
     .init(InitConfig {
         setup_code: std::env::var("CRED_PEER_SETUP_CODE")?,
         cred_url: None,          // 预置后页面上不再让操作者输
-        insecure_tls: false,     // 自签入口的首次注册才打开（P1 换 ca_file）
+        ca_file: None,           // 入口自签时的信任锚
+        insecure_tls: false,     // 自签入口的首次注册才打开（页面需显式确认）
+        expected_cred_cert_sha256: None, // 可选：固定入口叶子证书指纹（64 hex）
     });
 ```
 
