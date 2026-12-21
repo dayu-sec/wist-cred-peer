@@ -108,7 +108,7 @@ async fn show_init(State(peer): State<Arc<Peer>>, headers: HeaderMap) -> Respons
         .is_some_and(|value| value.contains("text/html"));
 
     if wants_html {
-        return Html(page(state, &config, &preset_url)).into_response();
+        return Html(page(state, config, &preset_url)).into_response();
     }
     Json(json!({
         "state": state.as_str(),

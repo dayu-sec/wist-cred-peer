@@ -6,6 +6,7 @@ use wist_auth::credential::{CredentialError, CredentialStore, StoreParams, Verif
 use wist_auth::trust_bundle::TrustBundle;
 use wist_pki::PeerIdentity;
 
+use crate::anchors::ServedTrustAnchors;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::trust::{ApplyResult, TrustError, TrustRuntime};
@@ -197,6 +198,11 @@ impl Peer {
 
     pub fn supported_signature_algorithms(&self) -> Vec<&'static str> {
         self.trust.supported_algorithms()
+    }
+
+    /// 本服务向 cred 暴露的信任锚（每次请求按配置读文件，文件轮换无需重启）。
+    pub fn served_trust_anchors(&self) -> std::result::Result<ServedTrustAnchors, String> {
+        crate::anchors::served(&self.config)
     }
 
     pub(crate) fn apply_trust_bundle(

@@ -92,13 +92,36 @@ cd wist-cred-stack
 
 它演示的正是本 crate 的全部职责：收 register/revoke、自己的摘要表、双向认证、心跳。
 
+## 导出信任证书给 cred（0.7+）
+
+除了接收 cred 推送，本服务也可以**反向**把需要让其它系统信任的证书公钥暴露给 cred，
+由 cred 主动来拉取（`GET /api/v1/internal/trust-anchors`，走同一个 mTLS 监听）：
+
+```rust
+use wist_cred_peer::{Config, TrustAnchorFile};
+
+let config = Config::new("wist-center", "/var/lib/wist-center/credentials.json")
+    .allow_issuer("wist-cred")
+    .trust_anchor(
+        TrustAnchorFile::new("/wist-center/ca/control-center.pem")
+            .hosts(["center.internal"]), // 省略则 cred 回落为该认证系统登记的 host
+    );
+```
+
+- 每次请求按配置读文件，证书轮换只需替换文件、**无需重启**；
+- `kind` 不写时按证书 `basicConstraints` 自动判定（`CA=true` → `ca`，否则 `leaf`）；
+- `id` 不写时由 cred 按 `peer-<service>-<sha12>` 生成（新证书产生新候选，旧锚保留）；
+- 任一文件不可读/不合法时端点返回 500 `trust_anchors_unavailable`，`/healthz` 同时带
+  `trust_anchors_error`，不会静默返回空列表。
+
 ## 契约
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `POST` | `<base_path>` | `register`：收一条摘要（`revision` 单调，低版本拒） |
 | `POST` | `<base_path>/{credential_id}/revoke` | 撤销，幂等；开验签时带 `revoked_at` + `signature` |
-| `GET` | `/healthz` | 心跳（cred 每 30s 探一次；含 `rejected_on_load`） |
+| `GET` | `/api/v1/internal/trust-anchors` | 向 cred 提供本服务配置的信任证书（mTLS，仅允许白名单 issuer） |
+| `GET` | `/healthz` | 心跳（cred 每 30s 探一次；含 `rejected_on_load`、`trust_anchors_supported`、`trust_anchors_revision`、`trust_anchors_error`） |
 
 `base_path` 默认 `/api/v1/internal/credentials`，与 cred 推送地址的尾部一致。
 

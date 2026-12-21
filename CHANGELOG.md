@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.7.0] - 2026-12-21
+
+### 新增：向 cred 导出信任证书
+
+- 新增 `GET /api/v1/internal/trust-anchors`（走已有 mTLS 监听，仅允许 `allowed_issuers` 白名单）：
+  按配置读取证书文件并返回 `{revision, anchors}`；`revision` 为内容 sha256，文件轮换后自动变化。
+- 新增 `TrustAnchorFile` 配置与 `Config::trust_anchor` / `Config::trust_anchor_file`：
+  `file` / 可选 `kind`（未写时按 `basicConstraints` 判定）/ `hosts` / 可选 `id`；
+  每次请求读文件，证书轮换无需重启。
+- `/healthz` 新增 `trust_anchors_supported` / `trust_anchors_revision` / `trust_anchors_error`
+  （文件缺失或 PEM 非法时明确报错，不静默返回空列表）。
+- 端口与凭据校验：`kind` 与证书 `basicConstraints` 不一致直接报错；非法 PEM 报错。
+
+### 修复
+
+- 修掉 3 处既有 clippy 报错（`needless_borrow` / `manual_contains`），恢复 `-D warnings` 全绿。
+
 ## [0.6.0] - 2026-12-20
 
 ### 新增：trust bundle / issuer keyset 接收与 P-384

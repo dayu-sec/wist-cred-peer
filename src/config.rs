@@ -3,7 +3,54 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use wist_auth::trust_bundle::AnchorKind;
+
 use crate::DEFAULT_BASE_PATH;
+
+/// 一个要暴露给 cred 拉取的信任锚文件（证书公钥）。
+///
+/// 文件路径由部署配置显式给出（不在公共脚本里硬编码），按请求读取：
+/// 轮换时替换文件即可，无需重启。
+#[derive(Debug, Clone)]
+pub struct TrustAnchorFile {
+    pub file: PathBuf,
+    /// 不写时按证书 `basicConstraints` 自动判定（CA=true → ca，否则 leaf）。
+    pub kind: Option<AnchorKind>,
+    /// 这个锚适用的主机名；空 = 由 cred 回落为 `[peer.host]`。
+    pub hosts: Vec<String>,
+    /// 可选的自定义锚 id；不写时留给 cred 按 `peer-<service>-<sha12>` 生成。
+    pub id: Option<String>,
+}
+
+impl TrustAnchorFile {
+    pub fn new(file: impl Into<PathBuf>) -> Self {
+        Self {
+            file: file.into(),
+            kind: None,
+            hosts: Vec::new(),
+            id: None,
+        }
+    }
+
+    pub fn kind(mut self, kind: AnchorKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    pub fn hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.hosts = hosts.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+}
 
 /// 一个验证方（X）的接入配置。
 ///
@@ -49,6 +96,8 @@ pub struct Config {
     pub init: Option<InitConfig>,
     /// 注册产物落点。`None` = 不参与初始化流程。
     pub identity: Option<IdentityFiles>,
+    /// 向 cred 暴露的信任锚文件（cred 主动拉取；空 = 拉取时返回空列表）。
+    pub trust_anchors: Vec<TrustAnchorFile>,
 }
 
 /// 自注册（初始化页）的配置。
@@ -99,7 +148,20 @@ impl Config {
             publish_endpoint: None,
             init: None,
             identity: None,
+            trust_anchors: Vec::new(),
         }
+    }
+
+    /// 增加一个由 cred 主动拉取的信任锚文件。
+    pub fn trust_anchor(mut self, anchor: TrustAnchorFile) -> Self {
+        self.trust_anchors.push(anchor);
+        self
+    }
+
+    /// 简便写法：只给证书文件（kind 自动判定，hosts 由 cred 回落 peer.host）。
+    pub fn trust_anchor_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.trust_anchors.push(TrustAnchorFile::new(file));
+        self
     }
 
     /// 本机在 cred 眼里的收数地址（部署配置渲染）。

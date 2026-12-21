@@ -427,11 +427,7 @@ fn rebuild_verifier_keys(base: &[VerifierKey], keyset: Option<&IssuerKeySet>) ->
     };
     let mut keys = Vec::new();
     for key in &keyset.keys {
-        if !key
-            .purpose
-            .iter()
-            .any(|purpose| *purpose == KeyPurpose::TrustBundle)
-        {
+        if !key.purpose.contains(&KeyPurpose::TrustBundle) {
             continue;
         }
         if key.status == KeyStatus::Retired {
@@ -460,11 +456,7 @@ fn rebuild_credential_keys(
     };
     let mut keys = Vec::new();
     for key in &keyset.keys {
-        if !key
-            .purpose
-            .iter()
-            .any(|purpose| *purpose == KeyPurpose::Credential)
-        {
+        if !key.purpose.contains(&KeyPurpose::Credential) {
             continue;
         }
         if let Ok(verifier) = wist_auth::signing::parse_verifier_key_line(&format!(

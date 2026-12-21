@@ -48,7 +48,8 @@ pub(crate) fn router(peer: Arc<Peer>, with_verify_endpoint: bool) -> Router {
     let mut app = Router::new()
         .route(&base, post(register))
         .route(&format!("{base}/{{credential_id}}/revoke"), post(revoke))
-        .route("/healthz", get(healthz));
+        .route("/healthz", get(healthz))
+        .route("/api/v1/internal/trust-anchors", get(get_trust_anchors));
     if peer.trust_bundle_supported() {
         app = app
             .route("/api/v1/internal/trust-bundle", put(put_trust_bundle))
@@ -130,6 +131,11 @@ async fn revoke(
 
 /// `GET /healthz`：cred 的心跳探这里（不是 `/`，避免和业务首页混在一起）。
 async fn healthz(State(peer): State<Arc<Peer>>) -> Json<Value> {
+    let anchors = peer.served_trust_anchors();
+    let (trust_anchors_revision, trust_anchors_error) = match &anchors {
+        Ok(served) => (Some(served.revision.clone()), None),
+        Err(error) => (None, Some(error.clone())),
+    };
     Json(json!({
         "status": "ok",
         "audience": peer.config().audience,
@@ -141,7 +147,28 @@ async fn healthz(State(peer): State<Arc<Peer>>) -> Json<Value> {
         "root_rotation": peer.root_rotation_supported(),
         "issuer_keys_generation": peer.issuer_keys_generation(),
         "supported_sig_algs": peer.supported_signature_algorithms(),
+        "trust_anchors_supported": true,
+        "trust_anchors_revision": trust_anchors_revision,
+        "trust_anchors_error": trust_anchors_error,
     }))
+}
+
+/// `GET /api/v1/internal/trust-anchors`：cred 主动拉取本服务配置的信任锚（证书公钥）。
+async fn get_trust_anchors(
+    State(peer): State<Arc<Peer>>,
+    identity: Option<Extension<PeerIdentity>>,
+) -> Response {
+    if let Err(denial) = peer.authorize(identity.as_ref().map(|Extension(id)| id)) {
+        return denial.into_response();
+    }
+    match peer.served_trust_anchors() {
+        Ok(served) => Json(served).into_response(),
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "trust_anchors_unavailable",
+            error,
+        ),
+    }
 }
 
 const MAX_TRUST_BODY_BYTES: usize = 1024 * 1024;
@@ -885,6 +912,133 @@ mod tests {
             value["supported_sig_algs"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
+        );
+    }
+
+    async fn get_json(
+        app: Router,
+        uri: &str,
+        identity: Option<PeerIdentity>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap();
+        if let Some(identity) = identity {
+            request.extensions_mut().insert(identity);
+        }
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value)
+    }
+
+    fn test_cert(cn: &str, is_ca: bool) -> String {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, cn);
+        params.is_ca = if is_ca {
+            IsCa::Ca(BasicConstraints::Unconstrained)
+        } else {
+            IsCa::NoCa
+        };
+        let key = KeyPair::generate().expect("key");
+        params.self_signed(&key).expect("self signed").pem()
+    }
+
+    #[tokio::test]
+    async fn trust_anchors_endpoint_serves_configured_files_only_to_cred() {
+        let dir = TempDir::new("served-anchors");
+        let ca_path = dir.0.join("control-center.pem");
+        let leaf_path = dir.0.join("center-server.pem");
+        std::fs::write(&ca_path, test_cert("Control Center CA", true)).expect("write ca");
+        std::fs::write(&leaf_path, test_cert("center", false)).expect("write leaf");
+        let config = Config::new("wist-center", dir.0.join("credentials.json"))
+            .allow_issuer("wist-cred")
+            .trust_anchor(
+                crate::TrustAnchorFile::new(&ca_path)
+                    .hosts(["wgc.alpha.jingang.cloud", "center.alpha.jingang.cloud"]),
+            )
+            .trust_anchor(crate::TrustAnchorFile::new(&leaf_path).id("center-server"));
+        let app = Peer::open(config).expect("open peer").router();
+
+        // 无客户端证书 / 非 cred 签发方都被拒。
+        let (status, body) = get_json(app.clone(), "/api/v1/internal/trust-anchors", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], "client_certificate_required");
+        let (status, body) = get_json(
+            app.clone(),
+            "/api/v1/internal/trust-anchors",
+            Some(identity("someone-else")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "issuer_not_allowed");
+
+        let (status, body) = get_json(
+            app.clone(),
+            "/api/v1/internal/trust-anchors",
+            Some(identity("wist-cred")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let revision = body["revision"].as_str().expect("revision");
+        assert_eq!(revision.len(), 64);
+        let anchors = body["anchors"].as_array().expect("anchors");
+        assert_eq!(anchors.len(), 2);
+        assert_eq!(anchors[0]["kind"], "ca");
+        assert_eq!(
+            anchors[0]["hosts"],
+            json!(["wgc.alpha.jingang.cloud", "center.alpha.jingang.cloud"])
+        );
+        // 未配置 id 时不代为编造（交给 cred 按 service+sha 生成，满足 64 字符上限）。
+        assert!(anchors[0].get("id").is_none());
+        assert!(
+            anchors[0]["pem"]
+                .as_str()
+                .expect("pem")
+                .contains("BEGIN CERTIFICATE")
+        );
+        assert_eq!(anchors[1]["kind"], "leaf");
+        assert_eq!(anchors[1]["id"], "center-server");
+
+        // healthz 带能力与 revision（cred 心跳据此触发拉取）。
+        let (status, health) = get_json(app, "/healthz", None).await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["trust_anchors_supported"], true);
+        assert_eq!(health["trust_anchors_revision"], revision);
+        assert!(health["trust_anchors_error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn missing_trust_anchor_file_is_reported_not_silently_empty() {
+        let dir = TempDir::new("missing-anchor");
+        let config = Config::new("wist-center", dir.0.join("credentials.json"))
+            .allow_issuer("wist-cred")
+            .trust_anchor_file(dir.0.join("nope.pem"));
+        let app = Peer::open(config).expect("open peer").router();
+        let (status, body) = get_json(
+            app.clone(),
+            "/api/v1/internal/trust-anchors",
+            Some(identity("wist-cred")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["code"], "trust_anchors_unavailable");
+
+        let (status, health) = get_json(app, "/healthz", None).await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert!(health["trust_anchors_revision"].is_null());
+        assert!(
+            health["trust_anchors_error"]
+                .as_str()
+                .is_some_and(|text| text.contains("nope.pem"))
         );
     }
 }

@@ -44,6 +44,7 @@
 //! - `revision` 单调：低 revision 的 `register` 被拒，撤销后无法复活。
 //! - C 提议的角色 / 有效期 / 资源由本服务**裁剪**（D9），不是照单全收。
 
+mod anchors;
 mod api;
 mod config;
 mod error;
@@ -53,7 +54,8 @@ mod peer;
 mod serve;
 mod trust;
 
-pub use config::{Config, IdentityFiles, InitConfig};
+pub use anchors::{ServedTrustAnchor, ServedTrustAnchors};
+pub use config::{Config, IdentityFiles, InitConfig, TrustAnchorFile};
 pub use error::{Error, Result};
 pub use init::{InitState, router as init_router, state as init_state};
 pub use login::{Login, LoginError, router as login_router};
