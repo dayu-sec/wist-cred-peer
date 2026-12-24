@@ -51,15 +51,18 @@ mod error;
 mod init;
 mod login;
 mod peer;
+mod secret_api;
+mod secrets;
 mod serve;
 mod trust;
 
 pub use anchors::{ServedTrustAnchor, ServedTrustAnchors};
-pub use config::{Config, IdentityFiles, InitConfig, TrustAnchorFile};
+pub use config::{Config, IdentityFiles, InitConfig, SecretConfig, TrustAnchorFile};
 pub use error::{Error, Result};
 pub use init::{InitState, router as init_router, state as init_state};
 pub use login::{Login, LoginError, router as login_router};
 pub use peer::Peer;
+pub use secrets::{ApplyOutcome, SecretError, SecretSummary, SecretValue};
 pub use serve::{TlsFiles, serve, serve_router, serve_when_ready};
 
 /// 契约里默认的接收路径（`register` = `POST <base>`，`revoke` = `POST <base>/{id}/revoke`）。

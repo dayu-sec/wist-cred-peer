@@ -9,6 +9,7 @@ use wist_pki::PeerIdentity;
 use crate::anchors::ServedTrustAnchors;
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::secrets::SecretStore;
 use crate::trust::{ApplyResult, TrustError, TrustRuntime};
 
 /// 一个验证方（X）的运行时。
@@ -20,6 +21,8 @@ pub struct Peer {
     store: CredentialStore,
     /// trust bundle / issuer keyset 状态（watch 通知宿主热加载）。
     trust: Arc<TrustRuntime>,
+    /// 安全资源订阅状态（密文落盘 + 明文内存）。`None` = 本服务不接收资源。
+    secrets: Option<Arc<SecretStore>>,
     /// 初始化闸门：**跟着进程（Peer）走**，不跟着 router 走 ——
     /// 同一个 Peer 可能被构建出多个 router（测试、多端口挂载），而"只允许初始化一次"
     /// 是进程级不变量。
@@ -142,11 +145,16 @@ impl Peer {
 
         let trust = Arc::new(TrustRuntime::open(&config));
         store.update_issuer_public_keys(trust.credential_keys());
+        let secrets = match &config.secrets {
+            Some(secret_config) => Some(Arc::new(SecretStore::open(secret_config)?)),
+            None => None,
+        };
         Ok(Arc::new(Self {
             config: Arc::new(config),
             init_gate: tokio::sync::Mutex::new(()),
             store,
             trust,
+            secrets,
         }))
     }
 
@@ -227,6 +235,38 @@ impl Peer {
                 .update_issuer_public_keys(self.trust.credential_keys());
         }
         result
+    }
+
+    /// 订阅者侧的秘密存储（未启用时为 `None`）。
+    pub fn secret_store(&self) -> Option<&Arc<SecretStore>> {
+        self.secrets.as_ref()
+    }
+
+    pub fn secrets_enabled(&self) -> bool {
+        self.secrets.is_some()
+    }
+
+    /// 本机订阅者公钥（hex），发给 cred 登记用。
+    pub fn secret_public_key_hex(&self) -> Option<String> {
+        self.secrets.as_ref().map(|store| store.public_key_hex())
+    }
+
+    /// 本机密钥标识（与 cred 按公钥推导的值一致）。
+    pub fn secret_kid(&self) -> Option<&str> {
+        self.secrets.as_ref().map(|store| store.kid())
+    }
+
+    /// 宿主读取内存里的明文资源。
+    pub fn secret_value(&self, collection: &str, key: &str) -> Option<crate::secrets::SecretValue> {
+        self.secrets.as_ref()?.get(collection, key)
+    }
+
+    /// 宿主读取资源的本地路由（**只应挂在本服务自己的内网/进程内监听上**）。
+    ///
+    /// 端点：`GET /api/v1/secrets`、`GET /api/v1/secrets/{collection}`、
+    /// `GET /api/v1/secrets/{collection}/{key}`。
+    pub fn secret_router(self: &Arc<Self>) -> axum::Router {
+        crate::secret_api::router(self.clone())
     }
 
     /// axum 路由：`POST {base}`、`POST {base}/{id}/revoke`、`GET /healthz`。

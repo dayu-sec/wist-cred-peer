@@ -15,6 +15,8 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wist_auth::credential::{CredentialEntry, CredentialError};
+use wist_auth::envelope::{self, Envelope};
+use wist_auth::signing::{SignatureAlgorithm, verify_message};
 use wist_auth::trust_bundle::{IssuerKeySet, TrustBundle};
 use wist_pki::PeerIdentity;
 
@@ -43,6 +45,34 @@ pub struct VerifyRequest {
     pub token: String,
 }
 
+/// `PUT /api/v1/internal/secrets` 的请求体：一条资源条目的密文信封。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretPutRequest {
+    pub audience: String,
+    pub collection: String,
+    pub key: String,
+    pub revision: u64,
+    pub cek_id: String,
+    pub envelope: Envelope,
+    #[serde(default)]
+    pub signature_algorithm: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+/// `POST /api/v1/internal/secrets/{collection}/{key}/delete` 的请求体。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretDeleteRequest {
+    pub audience: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub signature_algorithm: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
 pub(crate) fn router(peer: Arc<Peer>, with_verify_endpoint: bool) -> Router {
     let base = peer.config().base_path.clone();
     let mut app = Router::new()
@@ -56,6 +86,14 @@ pub(crate) fn router(peer: Arc<Peer>, with_verify_endpoint: bool) -> Router {
             .route(
                 "/api/v1/internal/issuer-keys",
                 put(put_issuer_keys).get(get_issuer_keys),
+            );
+    }
+    if peer.secrets_enabled() {
+        app = app
+            .route("/api/v1/internal/secrets", put(put_secret))
+            .route(
+                "/api/v1/internal/secrets/{collection}/{key}/delete",
+                post(delete_secret),
             );
     }
     if with_verify_endpoint {
@@ -150,6 +188,14 @@ async fn healthz(State(peer): State<Arc<Peer>>) -> Json<Value> {
         "trust_anchors_supported": true,
         "trust_anchors_revision": trust_anchors_revision,
         "trust_anchors_error": trust_anchors_error,
+        "secrets_enabled": peer.secrets_enabled(),
+        "secret_items": peer.secret_store().map(|store| store.item_count()).unwrap_or(0),
+        "secret_unreadable": peer
+            .secret_store()
+            .map(|store| store.unreadable_count())
+            .unwrap_or(0),
+        "secret_kid": peer.secret_kid(),
+        "secret_public_key": peer.secret_public_key_hex(),
     }))
 }
 
@@ -300,6 +346,185 @@ async fn verify(State(peer): State<Arc<Peer>>, Json(body): Json<VerifyRequest>) 
         )
             .into_response(),
     }
+}
+
+/// `PUT /api/v1/internal/secrets`：接收一条资源条目的密文信封（解密进内存、密文落盘）。
+async fn put_secret(
+    State(peer): State<Arc<Peer>>,
+    identity: Option<Extension<PeerIdentity>>,
+    Json(body): Json<SecretPutRequest>,
+) -> Response {
+    if let Err(denial) = peer.authorize(identity.as_ref().map(|Extension(id)| id)) {
+        return denial.into_response();
+    }
+    if body.audience != peer.config().audience {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "audience_mismatch",
+            format!(
+                "this service is {:?}, the secret targets {:?}",
+                peer.config().audience,
+                body.audience
+            ),
+        );
+    }
+    let canonical = envelope::canonical_secret_bytes(
+        &body.audience,
+        &body.collection,
+        &body.key,
+        body.revision,
+        &body.cek_id,
+        &body.envelope,
+    );
+    if let Some(response) = verify_secret_signature(
+        &peer,
+        &canonical,
+        body.signature_algorithm.as_deref(),
+        body.signature.as_deref(),
+    ) {
+        return response;
+    }
+    let Some(store) = peer.secret_store() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "secrets_disabled",
+            "this peer does not accept resource secrets",
+        );
+    };
+    match store.apply(
+        &body.collection,
+        &body.key,
+        body.revision,
+        &body.cek_id,
+        &body.envelope,
+    ) {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({
+                "accepted": true,
+                "applied": matches!(outcome, crate::secrets::ApplyOutcome::Applied),
+                "revision": body.revision,
+                "kid": store.kid(),
+            })),
+        )
+            .into_response(),
+        Err(error) => secret_error(error),
+    }
+}
+
+/// `POST /api/v1/internal/secrets/{collection}/{key}/delete`：删除条目（推墓碑）。
+async fn delete_secret(
+    State(peer): State<Arc<Peer>>,
+    identity: Option<Extension<PeerIdentity>>,
+    Path((collection, key)): Path<(String, String)>,
+    Json(body): Json<SecretDeleteRequest>,
+) -> Response {
+    if let Err(denial) = peer.authorize(identity.as_ref().map(|Extension(id)| id)) {
+        return denial.into_response();
+    }
+    if body.audience != peer.config().audience {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "audience_mismatch",
+            format!(
+                "this service is {:?}, the deletion targets {:?}",
+                peer.config().audience,
+                body.audience
+            ),
+        );
+    }
+    let canonical =
+        envelope::canonical_secret_delete_bytes(&body.audience, &collection, &key, body.revision);
+    if let Some(response) = verify_secret_signature(
+        &peer,
+        &canonical,
+        body.signature_algorithm.as_deref(),
+        body.signature.as_deref(),
+    ) {
+        return response;
+    }
+    let Some(store) = peer.secret_store() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "secrets_disabled",
+            "this peer does not accept resource secrets",
+        );
+    };
+    match store.delete(&collection, &key, body.revision) {
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({
+                "accepted": true,
+                "applied": matches!(outcome, crate::secrets::ApplyOutcome::Applied),
+                "revision": body.revision,
+            })),
+        )
+            .into_response(),
+        Err(error) => secret_error(error),
+    }
+}
+
+fn verify_secret_signature(
+    peer: &Peer,
+    canonical: &[u8],
+    alg: Option<&str>,
+    signature: Option<&str>,
+) -> Option<Response> {
+    match signature {
+        Some(signature) => {
+            let keys = peer.store().issuer_public_keys();
+            if keys.is_empty() {
+                // 没配签发方公钥（且 `require_signature` 已由配置期保证为关）：
+                // 传输层的 mTLS 已认证 cred，这里没法验签就不拿它当拒收理由。
+                if peer.config().require_signature {
+                    return Some(api_error(
+                        StatusCode::BAD_REQUEST,
+                        "secret_signature_invalid",
+                        "this peer requires signatures on secret pushes but has no issuer key",
+                    ));
+                }
+                return None;
+            }
+            let parsed = match alg.map(str::trim) {
+                None | Some("") => SignatureAlgorithm::Ed25519,
+                Some(text) => match SignatureAlgorithm::parse(text) {
+                    Ok(alg) => alg,
+                    Err(error) => {
+                        return Some(api_error(
+                            StatusCode::BAD_REQUEST,
+                            "secret_signature_invalid",
+                            error,
+                        ));
+                    }
+                },
+            };
+            if verify_message(canonical, signature, parsed, &keys) {
+                None
+            } else {
+                Some(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "secret_signature_invalid",
+                    "secret push signature does not verify against trusted issuer keys",
+                ))
+            }
+        }
+        None => {
+            if peer.config().require_signature {
+                Some(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "secret_signature_invalid",
+                    "this peer requires signatures on secret pushes",
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn secret_error(error: crate::secrets::SecretError) -> Response {
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::BAD_REQUEST);
+    api_error(status, error.code(), error.to_string())
 }
 
 fn credential_error(error: CredentialError) -> Response {
@@ -1040,5 +1265,287 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains("nope.pem"))
         );
+    }
+
+    // ── 安全资源（订阅者秘密）：推密文 → 内存解密 → 宿主读取 ─────────────
+
+    async fn send_json(
+        app: Router,
+        method: &str,
+        uri: &str,
+        identity: Option<PeerIdentity>,
+        body: Option<Value>,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let builder = Request::builder().method(method).uri(uri);
+        let mut request = match body {
+            Some(body) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        if let Some(identity) = identity {
+            request.extensions_mut().insert(identity);
+        }
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, headers, value)
+    }
+
+    fn secret_peer(dir: &TempDir, public: Vec<u8>) -> Arc<Peer> {
+        secret_peer_files(dir, public, "secrets.json", "secret.key")
+    }
+
+    fn secret_peer_with_key(dir: &TempDir, public: Vec<u8>, key_file: &str) -> Arc<Peer> {
+        secret_peer_files(dir, public, "secrets.json", key_file)
+    }
+
+    fn secret_peer_files(
+        dir: &TempDir,
+        public: Vec<u8>,
+        store_file: &str,
+        key_file: &str,
+    ) -> Arc<Peer> {
+        let config = Config::new("wist-center", dir.0.join("credentials.json"))
+            .allow_issuer("wist-cred")
+            .require_signature(true)
+            .issuer_public_key(public)
+            .secret_store(dir.0.join(store_file), dir.0.join(key_file));
+        Peer::open(config).expect("open secret peer")
+    }
+
+    fn secret_put_body(
+        private: &[u8],
+        peer: &Peer,
+        collection: &str,
+        key: &str,
+        revision: u64,
+        cek_id: &str,
+        value: &[u8],
+    ) -> Value {
+        let public = peer.secret_public_key_hex().expect("public key");
+        let mut bytes = [0u8; 32];
+        for (index, chunk) in public.as_bytes().chunks(2).enumerate() {
+            let hex = std::str::from_utf8(chunk).unwrap();
+            bytes[index] = u8::from_str_radix(hex, 16).unwrap();
+        }
+        let recipient = wist_auth::envelope::RecipientKey::new(
+            peer.secret_kid().expect("kid").to_string(),
+            bytes,
+        );
+        let envelope = wist_auth::envelope::encrypt(
+            value,
+            &wist_auth::envelope::secret_aad(collection, key, cek_id),
+            &[recipient],
+        )
+        .expect("encrypt");
+        let canonical = wist_auth::envelope::canonical_secret_bytes(
+            "wist-center",
+            collection,
+            key,
+            revision,
+            cek_id,
+            &envelope,
+        );
+        let signature = wist_auth::signing::sign_message(
+            &canonical,
+            wist_auth::signing::SignatureAlgorithm::Ed25519,
+            private,
+        )
+        .expect("sign");
+        json!({
+            "audience": "wist-center",
+            "collection": collection,
+            "key": key,
+            "revision": revision,
+            "cek_id": cek_id,
+            "envelope": envelope,
+            "signature": signature,
+        })
+    }
+
+    #[tokio::test]
+    async fn secret_push_decrypts_in_memory_and_host_api_serves_it() {
+        let dir = TempDir::new("secret-push");
+        let (private, public) = keypair();
+        let peer = secret_peer(&dir, public);
+        let app = peer.router();
+        let body = secret_put_body(&private, &peer, "gateways", "X4", 1, "cek-1", b"wmg_abc");
+        let (status, _, response) = send_json(
+            app,
+            "PUT",
+            "/api/v1/internal/secrets",
+            Some(identity("wist-cred")),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["accepted"], true);
+        assert_eq!(response["applied"], true);
+
+        let host = peer.secret_router();
+        let (status, headers, response) = send_json(
+            host.clone(),
+            "GET",
+            "/api/v1/secrets/gateways/X4",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["value"], "wmg_abc");
+        assert_eq!(response["revision"], 1);
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+
+        let (_, _, listing) = send_json(host, "GET", "/api/v1/secrets/gateways", None, None).await;
+        assert_eq!(listing["items"][0]["key"], "X4");
+        assert!(listing["items"][0].get("value").is_none());
+    }
+
+    #[tokio::test]
+    async fn secret_push_rejects_wrong_signature_and_wrong_audience() {
+        let dir = TempDir::new("secret-sig");
+        let (private, public) = keypair();
+        let peer = secret_peer(&dir, public);
+        let app = peer.router();
+
+        let mut body = secret_put_body(&private, &peer, "gateways", "X4", 1, "cek-1", b"wmg_abc");
+        body["signature"] = json!("00".repeat(64));
+        let (status, _, response) = send_json(
+            app.clone(),
+            "PUT",
+            "/api/v1/internal/secrets",
+            Some(identity("wist-cred")),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], "secret_signature_invalid");
+
+        let mut body = secret_put_body(&private, &peer, "gateways", "X4", 1, "cek-1", b"wmg_abc");
+        body["audience"] = json!("someone-else");
+        let (status, _, response) = send_json(
+            app,
+            "PUT",
+            "/api/v1/internal/secrets",
+            Some(identity("wist-cred")),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        assert_eq!(response["error"]["code"], "audience_mismatch");
+    }
+
+    #[tokio::test]
+    async fn secret_delete_clears_memory_and_blocks_replay() {
+        let dir = TempDir::new("secret-delete");
+        let (private, public) = keypair();
+        let peer = secret_peer(&dir, public);
+        let app = peer.router();
+        let body = secret_put_body(&private, &peer, "gateways", "X4", 1, "cek-1", b"wmg_abc");
+        let (status, _, response) = send_json(
+            app.clone(),
+            "PUT",
+            "/api/v1/internal/secrets",
+            Some(identity("wist-cred")),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+
+        let canonical =
+            wist_auth::envelope::canonical_secret_delete_bytes("wist-center", "gateways", "X4", 2);
+        let signature = wist_auth::signing::sign_message(
+            &canonical,
+            wist_auth::signing::SignatureAlgorithm::Ed25519,
+            &private,
+        )
+        .expect("sign delete");
+        let (status, _, response) = send_json(
+            app.clone(),
+            "POST",
+            "/api/v1/internal/secrets/gateways/X4/delete",
+            Some(identity("wist-cred")),
+            Some(json!({
+                "audience": "wist-center",
+                "revision": 2,
+                "signature": signature,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+
+        let host = peer.secret_router();
+        let (status, _, response) =
+            send_json(host, "GET", "/api/v1/secrets/gateways/X4", None, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+        assert_eq!(response["error"]["code"], "secret_not_found");
+
+        let (status, _, response) = send_json(
+            app,
+            "PUT",
+            "/api/v1/internal/secrets",
+            Some(identity("wist-cred")),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert_eq!(response["error"]["code"], "secret_revision_stale");
+    }
+
+    #[tokio::test]
+    async fn unreadable_secret_is_distinct_from_missing_and_counted_in_healthz() {
+        let dir = TempDir::new("secret-unreadable");
+        let (private, public) = keypair();
+        let peer = secret_peer(&dir, public.clone());
+        let body = secret_put_body(&private, &peer, "gateways", "X4", 1, "cek-1", b"wmg_abc");
+        let (status, _, response) = send_json(
+            peer.router(),
+            "PUT",
+            "/api/v1/internal/secrets",
+            Some(identity("wist-cred")),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        drop(peer);
+
+        // 换了一把私钥重启：密文还在、但解不开。先单独生成一把新钥。
+        drop(secret_peer_files(
+            &dir,
+            public.clone(),
+            "unused.json",
+            "secret-b.key",
+        ));
+        let rotated = secret_peer_with_key(&dir, public, "secret-b.key");
+        let host = rotated.secret_router();
+        let (status, _, response) = send_json(
+            host.clone(),
+            "GET",
+            "/api/v1/secrets/gateways/X4",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert_eq!(response["error"]["code"], "secret_unreadable");
+
+        let (status, _, listing) =
+            send_json(host, "GET", "/api/v1/secrets/gateways", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{listing}");
+        assert_eq!(listing["items"][0]["key"], "X4");
+        assert_eq!(listing["items"][0]["unreadable"], true);
+
+        let (status, _, health) = send_json(rotated.router(), "GET", "/healthz", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["secret_items"], 0);
+        assert_eq!(health["secret_unreadable"], 1);
     }
 }

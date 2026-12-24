@@ -52,6 +52,21 @@ impl TrustAnchorFile {
     }
 }
 
+/// 安全资源（订阅者秘密）落盘与私钥配置。
+///
+/// 启用后在 `Peer` 的路由里多出一组内部接收端点（cred 推送密文信封），
+/// 同时宿主可以通过 `Peer::secret_router()` / `Peer::secret_value()` 读内存里的明文。
+///
+/// **密文可以落盘，明文只在内存**：`store_path` 存的是信封（密文），
+/// `key_path` 是订阅者自己的 X25519 私钥（0600，自动生成）。
+#[derive(Debug, Clone)]
+pub struct SecretConfig {
+    /// 密文信封缓存（JSON，0600）。重启后用它 + 私钥在内存里重新解出明文。
+    pub store_path: PathBuf,
+    /// 订阅者 X25519 私钥（hex，0600）；文件不存在时自动生成并写入。
+    pub key_path: PathBuf,
+}
+
 /// 一个验证方（X）的接入配置。
 ///
 /// 全部是**本服务自己的决定**，不是 cred 传过来的：cred 只能提议，这里是上限。
@@ -98,6 +113,8 @@ pub struct Config {
     pub identity: Option<IdentityFiles>,
     /// 向 cred 暴露的信任锚文件（cred 主动拉取；空 = 拉取时返回空列表）。
     pub trust_anchors: Vec<TrustAnchorFile>,
+    /// 是否启用安全资源订阅（`None` = 不接收、不提供）。
+    pub secrets: Option<SecretConfig>,
 }
 
 /// 自注册（初始化页）的配置。
@@ -149,7 +166,23 @@ impl Config {
             init: None,
             identity: None,
             trust_anchors: Vec::new(),
+            secrets: None,
         }
+    }
+
+    /// 启用安全资源订阅：密文缓存 + 订阅者私钥落点。
+    ///
+    /// 配对调用：`store_path`（密文信封）与 `key_path`（X25519 私钥，0600）。
+    pub fn secret_store(
+        mut self,
+        store_path: impl Into<PathBuf>,
+        key_path: impl Into<PathBuf>,
+    ) -> Self {
+        self.secrets = Some(SecretConfig {
+            store_path: store_path.into(),
+            key_path: key_path.into(),
+        });
+        self
     }
 
     /// 增加一个由 cred 主动拉取的信任锚文件。

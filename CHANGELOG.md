@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.8.0] - 2026-12-24
+
+### 新增：安全资源订阅（secret store）
+
+- 订阅者侧秘密存储：`PUT /api/v1/internal/secrets` 接收 cred 推送的密文信封，
+  验签 / revision 单调 / 墓碑防重放，解密后明文仅存内存、密文落盘（0600，tmp + rename），
+  重启时用本机 X25519 私钥（`secret.key`）重新解密；
+- `POST /api/v1/internal/secrets/{collection}/{key}/delete`：删除条目并推墓碑；
+- 宿主读取：`Peer::secret_value()` 与本地路由 `Peer::secret_router()`
+  （`GET /api/v1/secrets[/{collection}[/{key}]]`，明文响应带 `Cache-Control: no-store`）；
+- `/healthz` 新增 `secrets_enabled` / `secret_items` / `secret_unreadable` / `secret_kid` / `secret_public_key`
+  （cred 心跳据此自动登记订阅者公钥）；
+- 配置新增 `SecretConfig` / `Config::secret_store(store_path, key_path)`；
+  store 非空而密钥文件缺失时**拒绝启动**（避免静默换钥使旧密文全部解不开）；
+- 解不开的历史信封进 `unreadable`：健康检查计数、列表带 `unreadable` 标记、宿主读取返回 `409 secret_unreadable`
+  （区别于 `404 secret_not_found`），重封后自动恢复可读。
+
 ## [0.7.0] - 2026-12-21
 
 ### 新增：向 cred 导出信任证书
