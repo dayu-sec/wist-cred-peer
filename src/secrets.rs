@@ -654,6 +654,7 @@ mod tests {
         SecretConfig {
             store_path: dir.0.join("secrets.json"),
             key_path: dir.0.join("secret.key"),
+            schema_path: None,
         }
     }
 
@@ -789,11 +790,13 @@ mod tests {
         let rotated_cfg = SecretConfig {
             store_path: cfg.store_path.clone(),
             key_path: dir.0.join("secret-b.key"),
+            schema_path: None,
         };
         drop(
             SecretStore::open(&SecretConfig {
                 store_path: dir.0.join("unused.json"),
                 key_path: rotated_cfg.key_path.clone(),
+                schema_path: None,
             })
             .expect("generate rotated key"),
         );

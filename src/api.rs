@@ -96,6 +96,9 @@ pub(crate) fn router(peer: Arc<Peer>, with_verify_endpoint: bool) -> Router {
                 post(delete_secret),
             );
     }
+    if peer.secret_schema_enabled() {
+        app = app.route("/api/v1/internal/secret-schema", get(get_secret_schema));
+    }
     if with_verify_endpoint {
         app = app.route("/verify", post(verify));
     }
@@ -174,6 +177,8 @@ async fn healthz(State(peer): State<Arc<Peer>>) -> Json<Value> {
         Ok(served) => (Some(served.revision.clone()), None),
         Err(error) => (None, Some(error.clone())),
     };
+    let (secret_schema_supported, secret_schema_revision, secret_schema_error) =
+        crate::schema::health(peer.config());
     Json(json!({
         "status": "ok",
         "audience": peer.config().audience,
@@ -196,6 +201,9 @@ async fn healthz(State(peer): State<Arc<Peer>>) -> Json<Value> {
             .unwrap_or(0),
         "secret_kid": peer.secret_kid(),
         "secret_public_key": peer.secret_public_key_hex(),
+        "secret_schema_supported": secret_schema_supported,
+        "secret_schema_revision": secret_schema_revision,
+        "secret_schema_error": secret_schema_error,
     }))
 }
 
@@ -212,6 +220,24 @@ async fn get_trust_anchors(
         Err(error) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "trust_anchors_unavailable",
+            error,
+        ),
+    }
+}
+
+/// `GET /api/v1/internal/secret-schema`：cred 主动拉取本服务维护的集合定义表。
+async fn get_secret_schema(
+    State(peer): State<Arc<Peer>>,
+    identity: Option<Extension<PeerIdentity>>,
+) -> Response {
+    if let Err(denial) = peer.authorize(identity.as_ref().map(|Extension(id)| id)) {
+        return denial.into_response();
+    }
+    match crate::schema::served(peer.config()) {
+        Ok(served) => Json(served).into_response(),
+        Err(error) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "secret_schema_unavailable",
             error,
         ),
     }
@@ -1265,6 +1291,114 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains("nope.pem"))
         );
+    }
+
+    #[tokio::test]
+    async fn secret_schema_endpoint_serves_configured_file_only_to_cred() {
+        let dir = TempDir::new("secret-schema");
+        let schema_path = dir.0.join("secret-schema.json");
+        std::fs::write(
+            &schema_path,
+            json!({
+                "version": 1,
+                "generated_at": 1_797_000_000,
+                "collections": [{
+                    "key": "gateway-maintenance",
+                    "display_name": "网关维护码",
+                    "items": ["gw-002", "gw-001", "gw-002"]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("write schema");
+        let config = Config::new("wist-center", dir.0.join("credentials.json"))
+            .allow_issuer("wist-cred")
+            .secret_store(dir.0.join("secrets.json"), dir.0.join("secret.key"))
+            .secret_schema(&schema_path);
+        let peer = Peer::open(config).expect("open peer");
+        assert!(peer.secret_schema_enabled());
+        let app = peer.router();
+
+        let (status, body) = get_json(app.clone(), "/api/v1/internal/secret-schema", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"]["code"], "client_certificate_required");
+
+        let (status, body) = get_json(
+            app.clone(),
+            "/api/v1/internal/secret-schema",
+            Some(identity("someone-else")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "issuer_not_allowed");
+
+        let (status, body) = get_json(
+            app.clone(),
+            "/api/v1/internal/secret-schema",
+            Some(identity("wist-cred")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"].as_str().expect("revision").len(), 64);
+        assert_eq!(body["schema"]["version"], 1);
+        assert_eq!(
+            body["schema"]["collections"][0]["display_name"],
+            "网关维护码"
+        );
+        // 条目去重保序。
+        assert_eq!(
+            body["schema"]["collections"][0]["items"],
+            json!(["gw-002", "gw-001"])
+        );
+
+        let (status, health) = get_json(app, "/healthz", None).await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["secret_schema_supported"], true);
+        assert!(health["secret_schema_revision"].is_string());
+        assert!(health["secret_schema_error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn secret_schema_route_is_missing_when_not_configured_and_errors_are_explicit() {
+        let dir = TempDir::new("secret-schema-missing");
+        let plain = peer(&dir);
+        let (status, body) = get_json(
+            plain.router(),
+            "/api/v1/internal/secret-schema",
+            Some(identity("wist-cred")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        let schema_path = dir.0.join("secret-schema.json");
+        let config = Config::new("wist-center", dir.0.join("credentials2.json"))
+            .allow_issuer("wist-cred")
+            .secret_store(dir.0.join("secrets.json"), dir.0.join("secret.key"))
+            .secret_schema(&schema_path);
+        let app = Peer::open(config).expect("open peer").router();
+        let (status, body) = get_json(
+            app.clone(),
+            "/api/v1/internal/secret-schema",
+            Some(identity("wist-cred")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["code"], "secret_schema_unavailable");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|text| text.contains("secret-schema.json"))
+        );
+
+        std::fs::write(&schema_path, "not json").expect("write bad schema");
+        let (status, body) = get_json(
+            app,
+            "/api/v1/internal/secret-schema",
+            Some(identity("wist-cred")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"]["code"], "secret_schema_unavailable");
     }
 
     // ── 安全资源（订阅者秘密）：推密文 → 内存解密 → 宿主读取 ─────────────

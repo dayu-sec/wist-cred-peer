@@ -246,6 +246,15 @@ impl Peer {
         self.secrets.is_some()
     }
 
+    /// 是否提供了主订阅者维护的集合定义表（`GET /api/v1/internal/secret-schema`）。
+    pub fn secret_schema_enabled(&self) -> bool {
+        self.config
+            .secrets
+            .as_ref()
+            .and_then(|secrets| secrets.schema_path.as_ref())
+            .is_some()
+    }
+
     /// 本机订阅者公钥（hex），发给 cred 登记用。
     pub fn secret_public_key_hex(&self) -> Option<String> {
         self.secrets.as_ref().map(|store| store.public_key_hex())

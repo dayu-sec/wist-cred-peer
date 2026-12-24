@@ -51,6 +51,7 @@ mod error;
 mod init;
 mod login;
 mod peer;
+mod schema;
 mod secret_api;
 mod secrets;
 mod serve;
@@ -62,6 +63,7 @@ pub use error::{Error, Result};
 pub use init::{InitState, router as init_router, state as init_state};
 pub use login::{Login, LoginError, router as login_router};
 pub use peer::Peer;
+pub use schema::{SECRET_SCHEMA_VERSION, SecretSchema, SecretSchemaCollection, ServedSecretSchema};
 pub use secrets::{ApplyOutcome, SecretError, SecretSummary, SecretValue};
 pub use serve::{TlsFiles, serve, serve_router, serve_when_ready};
 

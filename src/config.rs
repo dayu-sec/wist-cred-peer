@@ -65,6 +65,11 @@ pub struct SecretConfig {
     pub store_path: PathBuf,
     /// 订阅者 X25519 私钥（hex，0600）；文件不存在时自动生成并写入。
     pub key_path: PathBuf,
+    /// 可选：主订阅者维护的集合定义表文件（JSON）。
+    ///
+    /// 配了才挂 `GET /api/v1/internal/secret-schema`；按请求读文件，
+    /// 定义表只是元数据（集合 key / 展示名 / 已知条目 key），不含任何秘密值。
+    pub schema_path: Option<PathBuf>,
 }
 
 /// 一个验证方（X）的接入配置。
@@ -181,7 +186,18 @@ impl Config {
         self.secrets = Some(SecretConfig {
             store_path: store_path.into(),
             key_path: key_path.into(),
+            schema_path: None,
         });
+        self
+    }
+
+    /// 声明由本服务维护的集合定义表文件（调用前先启用 [`Config::secret_store`]）。
+    ///
+    /// 配了之后 cred 可以 `GET /api/v1/internal/secret-schema` 拉取期望的集合与条目 key。
+    pub fn secret_schema(mut self, path: impl Into<PathBuf>) -> Self {
+        if let Some(secrets) = self.secrets.as_mut() {
+            secrets.schema_path = Some(path.into());
+        }
         self
     }
 
