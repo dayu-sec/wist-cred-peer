@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.0] - 2026-12-24
+
+### 新增：安全资源集合定义表
+
+- 新增 `SecretSchema` / `SecretSchemaCollection` / `ServedSecretSchema` 类型：`normalize()`
+  校验集合与条目规模、名称规则与展示名，`served()` 读取定义表文件并计算内容摘要 `revision`；
+- 新增 `Config::secret_schema(path)` 与 `Peer::secret_schema_enabled()`；
+- 新增 mTLS 内部接口 `GET /api/v1/internal/secret-schema`：仅 `allowed_issuers` 白名单客户端可读，
+  返回 `{revision, schema}`；
+- `/healthz` 新增 `secret_schema_supported` / `secret_schema_revision` / `secret_schema_error`，
+  供 cred 心跳感知定义表变化与文件异常。
+
 ## [0.8.0] - 2026-12-24
 
 ### 新增：安全资源订阅（secret store）
